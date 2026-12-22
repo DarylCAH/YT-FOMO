@@ -1,7 +1,7 @@
 import json
 import os
 import re
-import shlex
+import signal
 import threading
 import time
 from subprocess import Popen, PIPE, STDOUT, DEVNULL
@@ -9,15 +9,18 @@ from typing import Dict, Optional, List
 from urllib import request, parse
 from collections import deque
 
-from .models import Channel, ChannelStatus, Progress
+from .library import Library
+from .models import Channel, ChannelStatus
+
+
+def channel_folder(channel: Channel) -> str:
+	# A subfolder per channel using its title or id, without file system unfriendly chars
+	name = channel.title.strip() or channel.channel_id or channel.id
+	return re.sub(r"[^a-zA-Z0-9._-]+", "_", name)
 
 
 def ensure_channel_output_dir(base_output_dir: str, channel: Channel) -> str:
-	# Create a subfolder per channel using its title or id
-	folder_name = channel.title.strip() or channel.channel_id or channel.id
-	# Sanitize file system unfriendly chars
-	folder_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", folder_name)
-	path = os.path.join(base_output_dir, folder_name)
+	path = os.path.join(base_output_dir, channel_folder(channel))
 	os.makedirs(path, exist_ok=True)
 	return path
 
@@ -40,12 +43,19 @@ def _normalize_live_url(url: str) -> str:
 
 
 class ChannelWatcher(threading.Thread):
-	def __init__(self, channel: Channel, output_dir: str, interval_seconds: int, log_sink: Optional[callable] = None, update_lock: Optional[threading.Lock] = None):
+	def __init__(self, channel: Channel, output_dir: str, interval_seconds: int, library: Library, log_sink: Optional[callable] = None, update_lock: Optional[threading.Lock] = None, others_recording: Optional[callable] = None):
 		super().__init__(daemon=True, name=f"watcher-{channel.id}")
 		self.channel = channel
 		self.interval_seconds = max(10, int(interval_seconds))
 		self.output_dir = ensure_channel_output_dir(output_dir, channel)
+		self.library = library
+		self.folder = channel_folder(channel)
+		self._others_recording = others_recording or (lambda me: False)
 		self._stop_event = threading.Event()
+		self._wake = threading.Event()
+		# Guards the recording process and what was asked of it.
+		self._proc_lock = threading.Lock()
+		self._stop_mode: Optional[str] = None
 		self.status = ChannelStatus(channel=channel)
 		self._proc: Optional[Popen] = None
 		# Optional notifications and auto-update
@@ -69,12 +79,34 @@ class ChannelWatcher(threading.Thread):
 
 	def stop(self) -> None:
 		self._stop_event.set()
+		self._wake.set()
 		# Try to gently terminate yt-dlp if running
-		if self._proc and self._proc.poll() is None:
-			try:
+		with self._proc_lock:
+			if self._proc and self._proc.poll() is None:
 				self._proc.terminate()
-			except Exception:
-				pass
+
+	def stop_recording(self, video_id: str, keep: bool) -> bool:
+		"""Stop this stream's recording. Keep: yt-dlp finishes the file. Otherwise what was saved is deleted."""
+		with self._proc_lock:
+			if self.status.video_id != video_id or self.status.state != "recording" or not self._proc or self._proc.poll() is not None:
+				return False
+			self._stop_mode = "keep" if keep else "discard"
+			self.status.state = "stopping"
+			self.library.decide(video_id, "stop")
+			# On a live stream yt-dlp takes an interrupt as "finish here" and still joins picture and sound.
+			self._proc.send_signal(signal.SIGINT if keep else signal.SIGTERM)
+			return True
+
+	def start_recording(self, video_id: str) -> bool:
+		if self.status.video_id != video_id or self.status.state not in ("live", "stopped", "saved"):
+			return False
+		self.library.set_aside(self.folder, video_id)
+		self.library.decide(video_id, "record")
+		self._wake.set()
+		return True
+
+	def wake(self) -> None:
+		self._wake.set()
 
 	def is_stopped(self) -> bool:
 		return self._stop_event.is_set()
@@ -99,7 +131,8 @@ class ChannelWatcher(threading.Thread):
 					backoff = min(300, self.interval_seconds * (2 ** max(0, self._consecutive_failures - 1)))
 					sleep_for = backoff if self._consecutive_failures > 0 else self.interval_seconds
 					self._log(f"[watcher] Not live: {self.channel.title}. Sleeping {sleep_for}s")
-				time.sleep(sleep_for)
+				self._wake.wait(sleep_for)
+				self._wake.clear()
 
 	def _record_once(self) -> None:
 		if self.is_stopped():
@@ -117,11 +150,36 @@ class ChannelWatcher(threading.Thread):
 		self.status.stream_thumbnail = probe.get("thumbnail")
 		self.status.progress.is_recording = False
 		self.status.progress.updated_at = time.time()
-		if not is_live_now:
-			# Not live; nothing to do this cycle
+		video_id = probe.get("id")
+		if not is_live_now or not video_id:
+			# One failed probe does not end a stream that was live a minute ago
+			if probe.get("live_status") == "error" and self.status.video_id:
+				self.status.is_live = True
+				return
+			self.status.video_id = None
+			self.status.live_since = None
+			self.status.state = "idle"
 			return
 
-		print(f"[watcher] Live detected: {self.channel.title}. Starting recording…", flush=True)
+		if self.status.video_id != video_id:
+			self.status.video_id = video_id
+			self.library.update(video_id, title=probe.get("title"))
+			self.library.fetch_thumb(video_id, probe.get("thumbnail"))
+		self.status.live_since = probe.get("since")
+
+		choice = self.library.decision(video_id)
+		if self.library.has_finished(self.folder, video_id):
+			self.status.state = "stopped" if choice == "stop" else "saved"
+			return
+		if choice == "stop":
+			self.status.state = "stopped"
+			return
+		if not self.channel.record and choice != "record":
+			self.status.state = "live"
+			return
+
+		effective_url = f"https://www.youtube.com/watch?v={video_id}"
+		self._log(f"[watcher] Live detected: {self.channel.title}. Starting recording…")
 		self._notify("Stream started", f"Channel: {self.channel.title}\nLink: {effective_url}", priority=3)
 
 		# Build output template
@@ -147,25 +205,36 @@ class ChannelWatcher(threading.Thread):
 		self.status.progress.updated_at = time.time()
 
 		start_time = time.time()
-		self._proc = Popen(cmd, stdout=PIPE, stderr=STDOUT, text=True, bufsize=1)
-		assert self._proc.stdout is not None
+		with self._proc_lock:
+			if self.is_stopped():
+				return
+			self._stop_mode = None
+			proc = self._proc = Popen(cmd, stdout=PIPE, stderr=STDOUT, text=True, bufsize=1)
+			self.status.state = "recording"
 		try:
-			for line in self._proc.stdout:
+			for line in proc.stdout:
 				if self.is_stopped():
 					break
 				line = line.rstrip("\n")
 				self._handle_output_line(line)
 		finally:
-			rc = self._proc.poll()
-			self._proc = None
+			rc = proc.wait()
+			with self._proc_lock:
+				self._proc = None
+				asked = self._stop_mode
+			if asked == "discard":
+				self.library.delete_working(self.folder, video_id)
+			elif asked == "keep" and not self.library.has_finished(self.folder, video_id):
+				self.library.rescue(video_id)
 			self.status.progress.is_recording = False
+			self.status.state = "stopped" if asked else ("saved" if rc == 0 else "live")
 			self.status.progress.updated_at = time.time()
 			# Non-zero return is typically "not live"
 			if rc and rc != 0:
 				self.status.is_live = False
 			self._log(f"[watcher] Recording finished for {self.channel.title} (rc={rc})")
 			# If completed successfully, send end notification, include duration and filesize
-			if rc == 0:
+			if rc == 0 and not asked:
 				end_time = time.time()
 				runtime = int(end_time - start_time)
 				h = runtime // 3600
@@ -179,22 +248,23 @@ class ChannelWatcher(threading.Thread):
 				filesize_mb = filesize // (1024 * 1024)
 				msg = f"Recorded duration: {h:02d}:{m:02d}:{s:02d}\nFile: {os.path.basename(filename) if filename else 'unknown'}\nSize: {filesize_mb} MB"
 				self._notify("Stream ended", msg, priority=5)
-				# Mandatory yt-dlp update after each completed recording
-				self._log("[watcher] Updating yt-dlp...")
-				try:
-					with self._update_lock:
-						up = Popen(["pip", "install", "--no-cache-dir", "-U", "yt-dlp"], stdout=PIPE, stderr=STDOUT, text=True)
-						_ = up.communicate(timeout=120)
-					self._log("[watcher] yt-dlp updated.")
-				except Exception as e:
-					self._log(f"[watcher] yt-dlp update failed: {e}")
+				# Update yt-dlp after each completed recording, unless another channel is using it
+				if not self._others_recording(self):
+					self._log("[watcher] Updating yt-dlp...")
+					try:
+						with self._update_lock:
+							up = Popen(["pip", "install", "--no-cache-dir", "-U", "yt-dlp"], stdout=PIPE, stderr=STDOUT, text=True)
+							_ = up.communicate(timeout=120)
+						self._log("[watcher] yt-dlp updated.")
+					except Exception as e:
+						self._log(f"[watcher] yt-dlp update failed: {e}")
 				# Enable fast-retry window for quick restarts
 				self._fast_retry_until = time.time() + 180
 
 	def _probe(self, url: str) -> Dict[str, Optional[str]]:
 		"""
 		Run a quick, low-cost probe using yt-dlp to determine live state and details.
-		Returns dict: {live_status, title, thumbnail}
+		Returns dict: {live_status, title, thumbnail, id, since}
 		"""
 		proc = None
 		try:
@@ -223,7 +293,8 @@ class ChannelWatcher(threading.Thread):
 			obj = json.loads(out)
 			def extract(entry: Dict[str, any]) -> Dict[str, Optional[str]]:
 				status = "is_live" if entry.get("is_live") else entry.get("live_status") or "not_live"
-				title = entry.get("title")
+				# yt-dlp adds the start time to a live stream's title
+				title = re.sub(r" \d{4}-\d\d-\d\d \d\d:\d\d$", "", entry.get("title") or "") or None
 				thumb = None
 				thumbs = entry.get("thumbnails") or entry.get("thumbnail")
 				if isinstance(thumbs, list) and thumbs:
@@ -233,7 +304,7 @@ class ChannelWatcher(threading.Thread):
 						thumb = thumbs[-1].get("url") if isinstance(thumbs[-1], dict) else None
 				elif isinstance(thumbs, str):
 					thumb = thumbs
-				return {"live_status": status, "title": title, "thumbnail": thumb}
+				return {"live_status": status, "title": title, "thumbnail": thumb, "id": entry.get("id"), "since": entry.get("release_timestamp") or entry.get("timestamp")}
 			if isinstance(obj, dict):
 				info = extract(obj)
 				if info.get("title") or info.get("live_status"):
@@ -314,7 +385,8 @@ class WatchManager:
 	Manages multiple channel watchers.
 	"""
 
-	def __init__(self, output_dir: str, interval_seconds: int):
+	def __init__(self, output_dir: str, interval_seconds: int, library: Library):
+		self.library = library
 		self.output_dir = output_dir
 		self.interval_seconds = interval_seconds
 		self._lock = threading.RLock()
@@ -333,9 +405,21 @@ class WatchManager:
 				buf = self._logs.get(cid)
 				if buf is not None:
 					buf.append(f"{time.strftime('%H:%M:%S')} {line}")
-			w = ChannelWatcher(channel, self.output_dir, self.interval_seconds, log_sink=sink, update_lock=self._update_lock)
+			w = ChannelWatcher(channel, self.output_dir, self.interval_seconds, self.library, log_sink=sink, update_lock=self._update_lock, others_recording=self._others_recording)
 			self._watchers[channel.id] = w
 			w.start()
+
+	def _others_recording(self, me: ChannelWatcher) -> bool:
+		with self._lock:
+			return any(w is not me and w.status.progress.is_recording for w in self._watchers.values())
+
+	def get(self, channel_id: str) -> Optional[ChannelWatcher]:
+		with self._lock:
+			return self._watchers.get(channel_id)
+
+	def recording_ids(self) -> set:
+		with self._lock:
+			return {w.status.video_id for w in self._watchers.values() if w.status.video_id and w.status.state in ("recording", "stopping")}
 
 	def stop_for_channel(self, channel_id: str) -> None:
 		with self._lock:

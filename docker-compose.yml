@@ -13,6 +13,7 @@ services:
       RETAIN_MAX_DAYS: ${RETAIN_MAX_DAYS:-0}
       RETAIN_MAX_SIZE_GB: ${RETAIN_MAX_SIZE_GB:-0}
       CLEAN_PART_AGE_HOURS: ${CLEAN_PART_AGE_HOURS:-0}
+      CLEANUP_MIN_AGE_HOURS: ${CLEANUP_MIN_AGE_HOURS:-24}
     volumes:
       - ./downloads:/downloads
       - ./data:/data

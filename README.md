@@ -48,7 +48,7 @@ docker compose up -d --build
 # On your LAN/Server: http://<your-server-ip>:8090
 ```
 
-Add a channel URL (or its `/live` link), click **Resolve** to confirm the channel and avatar, then **Add**. When the channel goes live, recording starts automatically. Finished files appear under `./downloads/<channel_name>/…`. Use **Download** / **Delete** from the UI.
+Add a channel URL (or its `/live` link), click **Find channel**, then **Add**. When the channel goes live, recording starts automatically; switch **Record every stream** off for a channel to be asked per stream instead. Finished files appear under `./downloads/<channel_name>/…`. Use **Download** / **Delete** from the UI.
 
 ---
 
@@ -59,6 +59,7 @@ These map directly to the `environment:` section in `docker-compose.yml`:
 - `HOST_PORT` (default `8090`) — host port for the web UI and API
 - `INTERVAL_SECONDS` (default `60`) — how often to probe each channel when idle
 - `GOTIFY_URL`, `GOTIFY_TOKEN` — optional push notifications on start/end
+- `CLEANUP_MIN_AGE_HOURS` (default `24`) — recordings newer than this are never suggested for deletion
 - `TZ` — container timezone (affects timestamps)
 - Retention (optional):
   - `RETAIN_MAX_DAYS` (default `0`) — delete recordings older than N days
@@ -68,7 +69,9 @@ These map directly to the `environment:` section in `docker-compose.yml`:
 ### Volumes
 
 - `./downloads:/downloads` — where recordings are stored
-- `./data:/data` — channel list and app state
+- `./data:/data` — channel list, pictures and app state
+
+Each recording also gets a picture (`.jpg`) and a title file (`.nfo`) beside it, which media servers such as Jellyfin read.
 
 ---
 
@@ -81,11 +84,24 @@ These map directly to the `environment:` section in `docker-compose.yml`:
 - `POST /api/channels` — Add a channel (`{ url, title?, channel_id?, thumbnail_url? }`)  
 - `DELETE /api/channels/{id}` — Remove a channel (stops watcher)  
 - `GET /api/status` — Current per‑channel status (live/recording/ETA/filename)  
-- `GET /api/recordings?channel_id=...` — List recent recordings (`?all=true` includes older files)  
+- `PATCH /api/channels/{id}` — `{ record: true|false }`: record every stream, or only chosen ones  
+- `GET /api/now` — Live streams and whether each is being recorded  
+- `POST /api/now/{channel}/{video}/stop?keep=true|false` — Stop a recording, keeping or deleting what was saved  
+- `POST /api/now/{channel}/{video}/record` — Record a live stream (again)  
+- `GET /api/library` — Recordings, unfinished recordings, and what could be deleted because it is still public  
+- `POST /api/cleanup` — `{ paths: [...] }`: delete those recordings, each only if YouTube still shows it as public; `GET` for progress  
+- `POST /api/unfinished/{video}/rescue`, `DELETE /api/unfinished/{video}` — Make a broken-off recording playable, or delete it  
+- `GET /api/recordings?channel_id=...` — List recordings  
 - `DELETE /api/recordings?path=...` — Delete a recording by relative path  
 - `GET /api/logs?channel_id=...` — Recent per‑channel log lines  
 - `GET /api/metrics` — Lightweight status metrics  
 - `GET /healthz` — Health check for load balancers and uptime monitors
+
+---
+
+## Tests
+
+`pip install fastapi 'uvicorn[standard]' pytest httpx && python -m pytest tests` (needs `ffmpeg`; `tests/bin/yt-dlp` stands in for YouTube).
 
 ---
 

@@ -22,6 +22,8 @@ class Channel:
 	thumbnail_url: Optional[str] = None
 	created_at: float = field(default_factory=lambda: time.time())
 	active: bool = True
+	# Record every stream without asking. Off: streams are reported, and recorded when someone chooses to.
+	record: bool = True
 
 	@staticmethod
 	def from_dict(data: Dict[str, Any]) -> "Channel":
@@ -33,6 +35,7 @@ class Channel:
 			thumbnail_url=data.get("thumbnail_url"),
 			created_at=data.get("created_at", time.time()),
 			active=bool(data.get("active", True)),
+			record=bool(data.get("record", True)),
 		)
 
 	def to_dict(self) -> Dict[str, Any]:
@@ -84,6 +87,10 @@ class ChannelStatus:
 	live_status: Optional[str] = None  # "is_live", "is_upcoming", "not_live"
 	stream_title: Optional[str] = None
 	stream_thumbnail: Optional[str] = None
+	video_id: Optional[str] = None
+	live_since: Optional[int] = None
+	# idle, live (not recording), recording, stopping, stopped (by a person), saved
+	state: str = "idle"
 
 	def to_dict(self) -> Dict[str, Any]:
 		return {
@@ -92,6 +99,9 @@ class ChannelStatus:
 			"live_status": self.live_status,
 			"stream_title": self.stream_title,
 			"stream_thumbnail": self.stream_thumbnail,
+			"video_id": self.video_id,
+			"live_since": self.live_since,
+			"state": self.state,
 			"progress": self.progress.to_dict(),
 			"last_check_at": self.last_check_at,
 		}

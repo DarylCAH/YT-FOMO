@@ -4,38 +4,59 @@
 	<meta charset="utf-8">
 	<meta name="viewport" content="width=device-width,initial-scale=1">
 	<title>YT-FOMO</title>
-	<link rel="stylesheet" href="/static/styles.css?v=4">
-	<meta name="color-scheme" content="dark light">
+	<link rel="stylesheet" href="/static/styles.css?v=5">
+	<meta name="color-scheme" content="dark">
 </head>
 <body>
 	<div id="belly" aria-hidden="true"></div>
 	<header class="container">
 		<h1>YT-FOMO</h1>
-		<p class="muted">Add channels, monitor live recording, and download past streams.</p>
 	</header>
 
 	<main class="container">
-		<section class="card">
-			<h2>Add channel</h2>
-			<div class="row">
-				<input id="urlInput" type="url" placeholder="Paste channel or live URL (e.g., https://www.yt.com/@name/live)">
-				<button id="resolveBtn">Resolve</button>
-			</div>
-			<div id="resolveInfo" class="resolve"></div>
+		<p id="offline" class="notice" role="status" hidden></p>
+
+		<section id="nowSection" hidden>
+			<h2 class="eyebrow">Live now</h2>
+			<div id="now"></div>
 		</section>
 
-		<section class="card">
-			<h2>Channels</h2>
+		<section id="spareSection" class="card" hidden>
+			<div class="row between">
+				<div>
+					<h2 id="spareTitle"></h2>
+					<p id="spareText" class="muted small"></p>
+				</div>
+				<button id="spareOpen" class="secondary" type="button">Choose what to delete</button>
+			</div>
+		</section>
+
+		<section>
+			<div class="row between">
+				<h2 class="eyebrow">Recordings</h2>
+				<span id="totals" class="mono muted small"></span>
+			</div>
+			<div class="filters">
+				<input id="search" type="search" placeholder="Search titles" aria-label="Search titles">
+				<div id="channelFilter" class="pills" role="group" aria-label="Channel"></div>
+			</div>
+			<div id="recordings" class="grid"></div>
+			<p id="empty" class="muted" hidden>No recordings match.</p>
+		</section>
+
+		<section id="unfinishedSection" hidden>
+			<h2 class="eyebrow">Unfinished</h2>
+			<div id="unfinished" class="grid"></div>
+		</section>
+
+		<section>
+			<h2 class="eyebrow">Channels</h2>
 			<div id="channels"></div>
-		</section>
-
-		<section class="card">
-			<h2>Recordings</h2>
-			<div class="row">
-				<select id="channelFilter"></select>
-				<button id="refreshRecs">Refresh</button>
-			</div>
-			<ul id="recordings" class="list"></ul>
+			<form id="addForm" class="row">
+				<input id="urlInput" type="url" required placeholder="https://www.youtube.com/@name" aria-label="Channel address">
+				<button>Find channel</button>
+			</form>
+			<div id="resolveInfo" class="resolve" role="status"></div>
 		</section>
 	</main>
 
@@ -43,10 +64,13 @@
 		<a href="https://github.com/yt-dlp/yt-dlp" target="_blank" rel="noopener">Powered by yt-dlp</a>
 	</footer>
 
+	<dialog id="ask" aria-labelledby="askTitle">
+		<h2 id="askTitle"></h2>
+		<div id="askBody"></div>
+		<div class="row end" id="askButtons"></div>
+	</dialog>
+
 	<script src="/static/bolts.js?v=3"></script>
-	<script src="/static/app.js?v=3"></script>
-	<script>window.App.init();</script>
+	<script src="/static/app.js?v=4"></script>
 </body>
 </html>
-
-

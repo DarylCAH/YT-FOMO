@@ -10,10 +10,10 @@ from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, AnyHttpUrl
 
+from .library import VIDEO_ID, Library, avatar_url
 from .models import Channel, generate_id
 from .storage import ChannelStore
-from .watcher import WatchManager
-import re
+from .watcher import WatchManager, channel_folder
 
 
 APP_TITLE = "YT-FOMO"
@@ -21,30 +21,22 @@ APP_TITLE = "YT-FOMO"
 OUTPUT_DIR = os.environ.get("OUTPUT_DIR", "/downloads")
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 INTERVAL_SECONDS = int(os.environ.get("INTERVAL_SECONDS", "60"))
-STARTED_AT = int(time.time())
+# A recording this new is never suggested for deletion: channels often hide a stream some hours after it ends
+CLEANUP_MIN_AGE_HOURS = int(os.environ.get("CLEANUP_MIN_AGE_HOURS", "24") or "24")
 
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 os.makedirs(DATA_DIR, exist_ok=True)
 
 store = ChannelStore(DATA_DIR)
-watch = WatchManager(OUTPUT_DIR, INTERVAL_SECONDS)
+library = Library(OUTPUT_DIR, DATA_DIR, CLEANUP_MIN_AGE_HOURS)
+watch = WatchManager(OUTPUT_DIR, INTERVAL_SECONDS, library)
+library.busy_ids = watch.recording_ids
 
 app = FastAPI(title=APP_TITLE)
 
 # Serve downloads and static assets
 app.mount("/downloads", StaticFiles(directory=OUTPUT_DIR), name="downloads")
 app.mount("/static", StaticFiles(directory=os.path.join(os.path.dirname(__file__), "static")), name="static")
-
-
-def _channel_folder_name(title: str, channel_id: str, fallback_id: str) -> str:
-	"""
-	Generate the same folder name as the watcher uses for a channel.
-	"""
-	base = (title or channel_id or fallback_id).strip()
-	if not base:
-		base = fallback_id
-	# Mirror watcher.ensure_channel_output_dir
-	return re.sub(r"[^a-zA-Z0-9._-]+", "_", base)
 
 
 class ResolveResponse(BaseModel):
@@ -68,11 +60,13 @@ class ChannelResponse(BaseModel):
 	channel_id: str
 	active: bool
 	thumbnail_url: Optional[str] = None
+	record: bool = True
+	avatar: Optional[str] = None
 
 	@staticmethod
 	def from_channel(c: Channel) -> "ChannelResponse":
 		return ChannelResponse(
-			id=c.id, url=c.url, title=c.title, channel_id=c.channel_id, active=c.active, thumbnail_url=c.thumbnail_url
+			id=c.id, url=c.url, title=c.title, channel_id=c.channel_id, active=c.active, thumbnail_url=c.thumbnail_url, record=c.record, avatar=library.avatar(c)
 		)
 
 
@@ -90,8 +84,8 @@ def _resolve_channel_info(url: str) -> Dict[str, Any]:
 		if (not channel_id) and isinstance(obj.get("id"), str) and obj.get("id", "").startswith("UC"):
 			channel_id = obj["id"]
 		# Try thumbnails in multiple shapes
-		thumb = None
-		if isinstance(obj.get("channel_thumbnails"), list) and obj["channel_thumbnails"]:
+		thumb = avatar_url(obj.get("thumbnails")) if isinstance(obj.get("thumbnails"), list) else None
+		if not thumb and isinstance(obj.get("channel_thumbnails"), list) and obj["channel_thumbnails"]:
 			thumbs = obj["channel_thumbnails"]
 			try:
 				thumb = sorted(thumbs, key=lambda t: (t.get("width", 0) or 0, t.get("height", 0) or 0))[-1].get("url")
@@ -223,6 +217,7 @@ def add_channel(body: AddChannelRequest) -> ChannelResponse:
 	store.upsert(channel)
 	# start watcher
 	watch.start_for_channel(channel)
+	threading.Thread(target=library.fetch_avatar, args=(channel,), daemon=True).start()
 	return ChannelResponse.from_channel(channel)
 
 
@@ -233,6 +228,125 @@ def delete_channel(channel_id: str) -> Dict[str, str]:
 	watch.stop_for_channel(channel_id)
 	store.delete(channel_id)
 	return {"status": "ok"}
+
+
+class ChannelSettings(BaseModel):
+	record: bool
+
+
+@app.patch("/api/channels/{channel_id}", response_model=ChannelResponse)
+def change_channel(channel_id: str, body: ChannelSettings) -> ChannelResponse:
+	"""Record every stream of this channel, or only the ones someone chooses. A recording under way carries on."""
+	channel = store.get(channel_id)
+	if not channel:
+		raise HTTPException(status_code=404, detail="Channel not found")
+	channel.record = body.record
+	store.upsert(channel)
+	w = watch.get(channel_id)
+	if w:
+		w.channel.record = body.record
+		w.wake()
+	return ChannelResponse.from_channel(channel)
+
+
+@app.get("/api/now")
+def now() -> Dict[str, Any]:
+	"""Streams that are live, and what is being done about each."""
+	streams = []
+	for s in watch.list_statuses():
+		if not s.video_id or s.state == "idle":
+			continue
+		streams.append({
+			"channel_id": s.channel.id,
+			"channel": s.channel.title,
+			"avatar": library.avatar(s.channel),
+			"video_id": s.video_id,
+			"title": s.stream_title or library.meta(s.video_id).get("title") or "",
+			"thumb": f"/api/thumb/{s.video_id}" if os.path.exists(library.thumb_path(s.video_id)) else None,
+			"watch_url": f"https://www.youtube.com/watch?v={s.video_id}",
+			"state": s.state,
+			"live_since": s.live_since,
+			"size": library.recording_size(channel_folder(s.channel), s.video_id) if s.state in ("recording", "stopping") else None,
+		})
+	return {"now": streams}
+
+
+@app.post("/api/now/{channel_id}/{video_id}/stop")
+def stop_recording(channel_id: str, video_id: str, keep: bool = True) -> Dict[str, str]:
+	w = watch.get(channel_id)
+	if not w or not w.stop_recording(video_id, keep):
+		raise HTTPException(status_code=409, detail="That stream is not being recorded")
+	return {"status": "ok"}
+
+
+@app.post("/api/now/{channel_id}/{video_id}/record")
+def record_stream(channel_id: str, video_id: str) -> Dict[str, str]:
+	w = watch.get(channel_id)
+	if not w or not w.start_recording(video_id):
+		raise HTTPException(status_code=409, detail="That stream is not live, or is already being recorded")
+	return {"status": "ok"}
+
+
+@app.get("/api/library")
+def get_library() -> Dict[str, Any]:
+	return library.view(store.list_channels(), channel_folder)
+
+
+@app.get("/api/thumb/{video_id}")
+def thumb(video_id: str) -> FileResponse:
+	if not VIDEO_ID.match(video_id) or not os.path.exists(library.thumb_path(video_id)):
+		raise HTTPException(status_code=404, detail="No picture")
+	return FileResponse(library.thumb_path(video_id), media_type="image/jpeg", headers={"Cache-Control": "max-age=86400"})
+
+
+@app.get("/api/avatar/{channel_id}")
+def avatar(channel_id: str) -> FileResponse:
+	channel = store.get(channel_id)
+	if not channel or not library.avatar(channel):
+		raise HTTPException(status_code=404, detail="No picture")
+	return FileResponse(library.avatar_path(channel.id), media_type="image/jpeg", headers={"Cache-Control": "max-age=86400"})
+
+
+def _idle_unfinished(video_id: str) -> Dict[str, Any]:
+	if not VIDEO_ID.match(video_id) or video_id in watch.recording_ids():
+		raise HTTPException(status_code=409, detail="That stream is being recorded")
+	g = library.find_unfinished(video_id)
+	if not g:
+		raise HTTPException(status_code=404, detail="Not found")
+	return g
+
+
+@app.post("/api/unfinished/{video_id}/rescue")
+def rescue(video_id: str) -> Dict[str, str]:
+	"""Turn what was saved into a playable file. Runs in the background; the library lists the outcome."""
+	_idle_unfinished(video_id)
+	threading.Thread(target=library.rescue, args=(video_id,), daemon=True).start()
+	return {"status": "ok"}
+
+
+@app.delete("/api/unfinished/{video_id}")
+def delete_unfinished(video_id: str) -> Dict[str, str]:
+	g = _idle_unfinished(video_id)
+	library.decide(video_id, "stop")
+	library.delete_working(g["folder"], video_id)
+	return {"status": "ok"}
+
+
+class CleanupRequest(BaseModel):
+	paths: List[str]
+
+
+@app.post("/api/cleanup")
+def start_cleanup(body: CleanupRequest) -> Dict[str, str]:
+	"""Delete recordings that are still public. YouTube is asked again about each one first."""
+	if not library.start_cleanup(body.paths):
+		raise HTTPException(status_code=409, detail="Already running")
+	return {"status": "ok"}
+
+
+@app.get("/api/cleanup")
+def cleanup_progress() -> Dict[str, Any]:
+	return library.cleanup
 
 
 @app.get("/api/status")
@@ -270,75 +384,20 @@ def healthz() -> Dict[str, str]:
 
 
 @app.get("/api/recordings")
-def recordings(
-	channel_id: Optional[str] = Query(default=None),
-	all: bool = Query(default=False, description="Include files from before the service start"),
-) -> List[Dict[str, Any]]:
-	"""
-	List recorded files. If channel_id provided, scope to that channel's subfolder.
-	"""
-	base = OUTPUT_DIR
-	result: List[Dict[str, Any]] = []
-
-	def add_record(path: str) -> None:
-		# Only include real, readable, non-empty files
-		if not os.path.isfile(path):
-			return
-		if not os.access(path, os.R_OK):
-			return
-		try:
-			size = os.path.getsize(path)
-			mtime = int(os.path.getmtime(path))
-		except OSError:
-			return
-		if size <= 0:
-			return
-		if not all and mtime < STARTED_AT:
-			return
-		result.append(
-			{
-				"path": os.path.relpath(path, base),
-				"name": os.path.basename(path),
-				"size": size,
-				"mtime": mtime,
-			}
-		)
-
-	if channel_id:
-		ch = store.get(channel_id)
-		if not ch:
-			raise HTTPException(status_code=404, detail="Channel not found")
-		# Look under this channel folder
-		folder = os.path.join(base, _channel_folder_name(ch.title, ch.channel_id, ch.id))
-		if os.path.isdir(folder):
-			for root, _, files in os.walk(folder):
-				for f in files:
-					if f.lower().endswith((".mkv", ".mp4", ".webm")):
-						add_record(os.path.join(root, f))
-	else:
-		for root, _, files in os.walk(base):
-			for f in files:
-				if f.lower().endswith((".mkv", ".mp4", ".webm")):
-					add_record(os.path.join(root, f))
-
-	# Newest first
-	result.sort(key=lambda x: x["mtime"], reverse=True)
-	return result
+def recordings(channel_id: Optional[str] = Query(default=None)) -> List[Dict[str, Any]]:
+	"""Every finished recording, newest first, or one channel's."""
+	if channel_id and not store.get(channel_id):
+		raise HTTPException(status_code=404, detail="Channel not found")
+	found = library.view(store.list_channels(), channel_folder)["recordings"]
+	return [r for r in found if not channel_id or r["channel_id"] == channel_id]
 
 
 @app.delete("/api/recordings")
 def delete_recording(path: str) -> Dict[str, str]:
-	"""
-	Delete a recording by its relative path under OUTPUT_DIR.
-	"""
-	# Normalize and validate path is within OUTPUT_DIR
-	target = os.path.normpath(os.path.join(OUTPUT_DIR, path))
-	if not target.startswith(os.path.abspath(OUTPUT_DIR) + os.sep) and os.path.abspath(target) != os.path.abspath(OUTPUT_DIR):
-		raise HTTPException(status_code=400, detail="Invalid path")
-	if not os.path.isfile(target):
-		raise HTTPException(status_code=404, detail="File not found")
+	"""Delete a recording by its relative path under OUTPUT_DIR, with its picture and title file."""
 	try:
-		os.remove(target)
+		if not library.delete_recording(path):
+			raise HTTPException(status_code=404, detail="File not found")
 	except OSError as e:
 		raise HTTPException(status_code=500, detail=f"Delete failed: {e}")
 	return {"status": "ok"}
@@ -350,6 +409,13 @@ def on_start() -> None:
 	for c in store.list_channels():
 		if c.active:
 			watch.start_for_channel(c)
+
+	def fetch_avatars() -> None:
+		for c in store.list_channels():
+			if not library.avatar(c):
+				library.fetch_avatar(c)
+	threading.Thread(target=fetch_avatars, daemon=True).start()
+	threading.Thread(target=library.run_checks, daemon=True).start()
 
 	# Background retention and cleanup scheduler (optional via env)
 	def retention_job() -> None:

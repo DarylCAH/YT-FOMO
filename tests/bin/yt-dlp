@@ -1,0 +1,24 @@
+#!/usr/bin/env python3
+"""Stands in for yt-dlp: a stream described by $FAKE/state.json, recorded with real ffmpeg test pictures."""
+import json, os, signal, subprocess, sys, time
+F = os.environ["FAKE"]; a = sys.argv[1:]
+st = lambda: json.load(open(F + "/state.json"))
+if "--dump-single-json" in a:
+	s = st()
+	if s.get("probe_error"): sys.exit(1)
+	print(json.dumps({"id": s["id"], "title": s["title"], "is_live": s["live"], "live_status": "is_live" if s["live"] else "was_live", "release_timestamp": int(os.environ.get("SINCE", "1000")), "thumbnails": []})); sys.exit(0)
+if "--skip-download" in a:
+	v = st()["videos"].get(a[-1].split("v=")[1], "ERROR: Video unavailable")
+	if v.startswith("ERROR"): print(v, file=sys.stderr); sys.exit(1)
+	print(f"{v}|was_live|NA|Proper title # 1 | part"); sys.exit(0)
+s = st(); open(F + "/starts", "a").write(a[-1] + "\n")
+stem = os.path.join(os.path.dirname(a[a.index("-o") + 1]), f"20261222_{s['title']}_{s['id']}")
+go = [True]; signal.signal(signal.SIGINT, lambda *_: go.__setitem__(0, False))
+subprocess.run(["ffmpeg","-v","error","-y","-f","lavfi","-i","testsrc=s=64x64:d=3","-f","mp4",stem+".f299.mkv.part"],check=True)
+subprocess.run(["ffmpeg","-v","error","-y","-f","lavfi","-i","sine=d=3","-f","mp4",stem+".f140.mkv.part"],check=True)
+open(stem + ".f299.mkv.part-Frag9.part", "w").write("x")
+print("[download] 1%", flush=True)
+while go[0] and st()["live"]: time.sleep(.05)
+if s.get("no_merge"): sys.exit(1)
+subprocess.run(["ffmpeg","-v","error","-y","-i",stem+".f299.mkv.part","-i",stem+".f140.mkv.part","-c","copy",stem+".mkv"],check=True)
+os.remove(stem+".f299.mkv.part"); os.remove(stem+".f140.mkv.part")
