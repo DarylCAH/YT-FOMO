@@ -89,7 +89,7 @@ Each recording also gets a picture (`.jpg`) and a title file (`.nfo`) beside it,
 - `POST /api/now/{channel}/{video}/stop?keep=true|false` — Stop a recording, keeping or deleting what was saved  
 - `POST /api/now/{channel}/{video}/record` — Record a live stream (again)  
 - `GET /api/library` — Recordings, unfinished recordings, and what could be deleted because it is still public  
-- `POST /api/cleanup` — `{ paths: [...] }`: delete those recordings, each only if YouTube still shows it as public; `GET` for progress  
+- `POST /api/cleanup` — `{ paths: [...], force: [...] }`: delete `paths` that YouTube shows as public when asked again, and `force` without asking; `GET` for progress, `POST /api/cleanup/cancel` while it is checking  
 - `POST /api/unfinished/{video}/rescue`, `DELETE /api/unfinished/{video}` — Make a broken-off recording playable, or delete it  
 - `GET /api/recordings?channel_id=...` — List recordings  
 - `DELETE /api/recordings?path=...` — Delete a recording by relative path  

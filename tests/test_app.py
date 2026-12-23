@@ -158,8 +158,28 @@ def test_cleanup_deletes_only_what_is_public_right_now(env):
 	paths = [r["path"] for r in L["recordings"]]
 	assert env.client.post("/api/cleanup", json={"paths": paths + ["../x.mkv"]}).status_code == 200
 	c = until(lambda: (lambda c: c if not c["running"] else None)(env.client.get("/api/cleanup").json()))
-	assert [k for k in files if files[k].exists()] == ["b", "c", "d"] and len(c["results"]) == 5
+	assert [k for k in files if files[k].exists()] == ["b", "c"] and len(c["results"]) == 5  # d is not suggested yet, but was chosen by hand
 	assert not files["a"].with_suffix(".jpg").exists()
+	assert c["phase"] == "deleting" and c["deleted"] == c["to_delete"] == 2
+	# chosen whatever YouTube says: no check, both go
+	left = [r["path"] for r in env.client.get("/api/library").json()["recordings"]]
+	env.client.post("/api/cleanup", json={"paths": left, "force": left})
+	c = until(lambda: (lambda c: c if not c["running"] else None)(env.client.get("/api/cleanup").json()))
+	assert c["to_check"] == 0 and c["deleted"] == 2 and not any(f.exists() for f in files.values())
+
+
+def test_cancelling_during_the_checks_deletes_nothing(env, monkeypatch):
+	import threading
+	files = [video(env, f"20261210_{k}_{(k * 11)[:11]}.mkv", age_h=48) for k in "ab"]
+	paths = [r["path"] for r in env.client.get("/api/recordings").json()]
+	begun, go = threading.Event(), threading.Event()
+	monkeypatch.setattr(env.lib, "check", lambda r: (begun.set(), go.wait(10), "public")[2])
+	assert env.client.post("/api/cleanup/cancel").status_code == 409
+	env.client.post("/api/cleanup", json={"paths": paths})
+	assert begun.wait(5) and env.client.post("/api/cleanup/cancel").status_code == 200
+	go.set()
+	c = until(lambda: (lambda c: c if not c["running"] else None)(env.client.get("/api/cleanup").json()))
+	assert c["cancelled"] and c["deleted"] == 0 and all(f.exists() for f in files)
 
 
 @pytest.mark.parametrize("code,out,err,want", [

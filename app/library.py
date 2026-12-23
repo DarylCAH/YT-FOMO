@@ -129,7 +129,7 @@ class Library:
 		# One delete, rescue or availability answer at a time.
 		self.files_lock = threading.RLock()
 		self._rescuing: Dict[str, str] = {}
-		self.cleanup: Dict[str, Any] = {"running": False, "total": 0, "results": []}
+		self.cleanup: Dict[str, Any] = {"running": False, "phase": "deleting", "total": 0, "to_check": 0, "to_delete": 0, "deleted": 0, "cancelled": False, "results": []}
 		# Set by the app: the ids being recorded right now.
 		self.busy_ids: Callable[[], set] = lambda: set()
 		os.makedirs(self.thumbs, exist_ok=True)
@@ -447,28 +447,59 @@ class Library:
 				time.sleep(120)
 
 	# --- freeing space -----------------------------------------------------
-	def start_cleanup(self, paths: List[str]) -> bool:
+	def start_cleanup(self, paths: List[str], force: List[str]) -> bool:
+		"""Delete `paths` that YouTube says are public right now, and `force` whatever it says."""
+		force = list(dict.fromkeys(force))
+		paths = [p for p in dict.fromkeys(paths) if p not in force]
 		with self._lock:
 			if self.cleanup["running"]:
 				return False
-			self.cleanup = {"running": True, "total": len(paths), "results": []}
-		threading.Thread(target=self._clean, args=(list(dict.fromkeys(paths)),), daemon=True).start()
+			self.cleanup = {"running": True, "phase": "checking" if paths else "deleting", "total": len(paths) + len(force), "to_check": len(paths),
+				"to_delete": 0, "deleted": 0, "cancelled": False, "results": []}
+		threading.Thread(target=self._clean, args=(paths, force), daemon=True).start()
 		return True
 
-	def _clean(self, paths: List[str]) -> None:
-		"""Each file is deleted only if YouTube says, right now, that the video is still public."""
+	def cancel_cleanup(self) -> bool:
+		"""Works until the first file is deleted."""
+		with self._lock:
+			if not self.cleanup["running"] or self.cleanup["phase"] != "checking":
+				return False
+			self.cleanup["cancelled"] = True
+			return True
+
+	def _clean(self, paths: List[str], force: List[str]) -> None:
+		"""Every check comes first, so cancelling during the checks deletes nothing."""
+		c = self.cleanup
 		try:
 			listed = {r["path"]: r for r in scan(self.base)["finished"]}
-			for p in paths:
+			going = []
+			for p in paths + force:
+				if c["cancelled"]:
+					return
 				r = listed.get(p)
-				if not r or not r["video_id"]:
-					self.cleanup["results"].append({"path": p, "deleted": False, "why": "missing"})
+				if not r:
+					c["results"].append({"path": p, "deleted": False, "why": "missing"})
 					continue
-				now = self.check(r)
-				ok = now == "public" and time.time() - r["mtime"] >= self.min_age and self.delete_recording(p)
-				self.cleanup["results"].append({"path": p, "title": self.meta(r["video_id"]).get("title") or r["title"], "size": r["size"], "deleted": bool(ok), "why": now})
+				why = "chosen" if p in force else self.check(r) if r["video_id"] else "unknown"
+				row = {"path": p, "title": self.meta(r["video_id"]).get("title") or r["title"], "size": r["size"], "deleted": False, "why": why}
+				c["results"].append(row)
+				if why in ("public", "chosen"):
+					going.append(row)
+			with self._lock:
+				if c["cancelled"]:
+					return
+				c["phase"], c["to_delete"] = "deleting", len(going)
+			for row in going:
+				try:
+					row["deleted"] = bool(self.delete_recording(row["path"]))
+				except OSError as e:
+					print(f"[library] Could not delete {row['path']}: {e}", flush=True)
+				if row["deleted"]:
+					c["deleted"] += 1
+				else:
+					row["why"] = "failed"
 		finally:
-			self.cleanup["running"] = False
+			c["running"] = False
 
 
 def probe_file(path: str) -> Dict[str, Any]:

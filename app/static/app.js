@@ -1,6 +1,6 @@
 (function () {
 	const $ = (s) => document.querySelector(s);
-	const state = { library: null, now: [], channels: [], channel: "", search: "" };
+	const state = { library: null, now: [], channels: [], channel: "", search: "", selecting: false, selected: new Set(), first: new Set() };
 
 	/** Build an element. Text is always set as text, never as markup. */
 	function el(tag, props = {}, ...kids) {
@@ -62,13 +62,13 @@
 	const who = (r) => el("div", { class: "who" }, picture(r.avatar, "avatar mini"), el("span", {}, r.channel));
 
 	/** A question with named answers. Resolves to the chosen value, or null. */
-	function ask(title, body, answers) {
+	function ask(title, body, answers, dismiss = answers.length ? "Cancel" : "Close") {
 		const d = $("#ask");
 		$("#askTitle").textContent = title;
 		$("#askBody").replaceChildren(...[body].flat());
 		return new Promise((done) => {
 			let picked = null;
-			const cancel = button("Cancel", "secondary", () => d.close());
+			const cancel = button(dismiss, "secondary", () => d.close());
 			$("#askButtons").replaceChildren(cancel, ...answers.map(([text, value, cls]) => button(text, cls || "", () => { picked = value; d.close(); })));
 			d.addEventListener("close", () => done(picked), { once: true });
 			d.showModal();
@@ -104,12 +104,17 @@
 
 	function card(r) {
 		const [text, cls] = AVAILABILITY[r.availability] || AVAILABILITY.unknown;
-		return el("article", { class: "rec-card" },
-			el("a", { class: "shot", href: fileUrl(r.path), "aria-label": `Play ${r.title}` }, picture(r.thumb), r.duration && el("span", { class: "len" }, length(r.duration))),
+		return el("article", { class: `rec-card ${state.selecting && state.selected.has(r.path) ? "is-picked" : ""}` },
+			state.selecting && el("label", { class: "tick" }, el("input", { type: "checkbox", "aria-label": `Select ${r.title}`, checked: state.selected.has(r.path), on: { change: (e) => {
+				state.selected[e.target.checked ? "add" : "delete"](r.path);
+				e.target.closest(".rec-card").classList.toggle("is-picked", e.target.checked);
+				renderSelection();
+			} } })),
+			el("a", { class: "shot", href: fileUrl(r.path), "aria-label": `Play ${r.title}` }, picture(r.thumb), r.duration >= 60 && el("span", { class: "len" }, length(r.duration))),
 			el("div", { class: "body" }, who(r), el("h3", { title: r.title }, r.title),
 				el("div", { class: "mono muted small" }, `${day(r)} · ${bytes(r.size)}${r.take ? " · earlier copy" : ""}`),
 				el("div", { class: "meta" }, chip(text, cls, ago(r.checked_at))),
-				el("div", { class: "row" },
+				!state.selecting && el("div", { class: "row" },
 					el("a", { class: "button small", href: fileUrl(r.path), download: r.name }, "Download"),
 					r.watch_url && el("a", { class: "button small secondary", href: r.watch_url, target: "_blank", rel: "noreferrer" }, "YouTube"),
 					button("Delete", "danger", async () => {
@@ -123,6 +128,8 @@
 		if (!L) return;
 		const words = state.search.toLowerCase().split(/\s+/).filter(Boolean);
 		const shown = L.recordings.filter((r) => (!state.channel || r.channel === state.channel) && words.every((w) => `${r.title} ${r.channel}`.toLowerCase().includes(w)));
+		state.selected = new Set(chosen().map((r) => r.path));
+		if (state.selecting) shown.sort((a, b) => state.first.has(b.path) - state.first.has(a.path));
 		$("#recordings").replaceChildren(...shown.map(card));
 		$("#empty").hidden = shown.length > 0;
 		$("#totals").textContent = `${shown.length} · ${bytes(shown.reduce((a, r) => a + r.size, 0))}${L.free ? ` · ${bytes(L.free)} free` : ""}`;
@@ -133,7 +140,8 @@
 
 		$("#spareSection").hidden = !L.spare.count;
 		$("#spareTitle").textContent = `Free up ${bytes(L.spare.size)}`;
-		$("#spareText").textContent = `${L.spare.count} ${L.spare.count === 1 ? "recording is" : "recordings are"} still public on YouTube.`;
+		$("#spareText").textContent = `${L.spare.count} ${L.spare.count === 1 ? "recording is" : "recordings are"} public on YouTube.`;
+		renderSelection();
 
 		$("#unfinishedSection").hidden = !L.unfinished.length;
 		$("#unfinished").replaceChildren(...L.unfinished.map((r) => el("article", { class: "rec-card" },
@@ -147,37 +155,92 @@
 					}))))));
 	}
 
-	async function chooseSpare() {
-		const list = state.library.recordings.filter((r) => r.spare);
-		const boxes = list.map((r) => {
-			const box = el("input", { type: "checkbox", value: r.path, checked: true });
-			return el("label", { class: "pick" }, box, el("span", {}, el("strong", {}, r.title), el("span", { class: "mono muted small" }, `${r.channel} · ${day(r)} · ${bytes(r.size)} · ${ago(r.checked_at)}`)));
-		});
-		const total = el("p", { class: "mono" });
-		const picked = () => boxes.map((b) => b.querySelector("input")).filter((i) => i.checked).map((i) => i.value);
-		const count = () => { const p = picked(); total.textContent = `${p.length} chosen · ${bytes(list.filter((r) => p.includes(r.path)).reduce((a, r) => a + r.size, 0))}`; };
-		const box = el("div", { class: "picks", on: { change: count } }, boxes);
-		count();
-		const a = await ask("Delete recordings that are still public", [say("Each one is checked again first, and kept if it is no longer public."), box, total], [["Delete chosen", "yes", "danger"]]);
-		const paths = picked();
-		if (!a || !paths.length) return;
-		await act(() => api("/api/cleanup", "POST", { paths }));
-		followCleanup();
+	const chosen = () => state.library.recordings.filter((r) => state.selected.has(r.path));
+	const weigh = (list) => bytes(list.reduce((a, r) => a + (r.size || 0), 0));
+	const several = (n) => `${n} ${n === 1 ? "recording" : "recordings"}`;
+
+	function renderSelection() {
+		const list = chosen();
+		$("#selectOpen").hidden = state.selecting || !state.library.recordings.length;
+		$("#selectBar").hidden = !state.selecting;
+		document.body.classList.toggle("selecting", state.selecting);
+		$("#selectCount").textContent = list.length ? `${list.length} selected · ${weigh(list)}` : "None selected";
+		$("#selectPublic").hidden = !state.library.recordings.some((r) => r.availability === "public" && !state.selected.has(r.path));
+		$("#selectDelete").disabled = !list.length;
+	}
+	function select(on, paths = []) {
+		state.selecting = on;
+		state.selected = new Set(paths);
+		state.first = new Set(paths); // ticked for you: shown first, and staying put when unticked
+		renderLibrary();
+	}
+	/** The banner: the suggested recordings, ticked on the page itself. */
+	function review() {
+		state.channel = state.search = $("#search").value = "";
+		select(true, state.library.recordings.filter((r) => r.spare).map((r) => r.path));
+		$("#recordingsSection").scrollIntoView({ block: "start", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
 	}
 
+	const titles = (list) => el("ul", { class: "titles" }, list.map((r) => {
+		const [text, cls] = r.why === "unknown" ? ["YouTube did not say", ""] : AVAILABILITY[r.why || r.availability] || [r.why === "failed" ? "Could not be deleted" : "Not found", "gone"];
+		return el("li", {}, el("span", {}, r.title || r.path), el("span", { class: `mono small ${cls === "gone" ? "warn" : "muted"}` }, text));
+	}));
+
+	async function deleteSelected() {
+		const list = chosen();
+		// Those already known not to be public are named here, so confirming covers them. The rest can have changed since the last check.
+		const settled = (r) => ["unlisted", "members", "private", "gone"].includes(r.availability);
+		const check = el("input", { type: "checkbox", checked: true });
+		const a = await ask(`Delete ${several(list.length)}?`, [
+			say(weigh(list)), titles(list),
+			...(list.every(settled) ? [] : [el("label", { class: "switch" }, check, "Check public status first")]),
+		], [["Delete", "yes", "danger"]]);
+		if (!a) return;
+		const ask_youtube = (r) => check.checked && !settled(r);
+		await clean(list.filter(ask_youtube), list.filter((r) => !ask_youtube(r)));
+	}
+
+	async function clean(check, force) {
+		try { await api("/api/cleanup", "POST", { paths: check.map((r) => r.path), force: force.map((r) => r.path) }); }
+		catch (e) { await ask("That did not work", say(e.message), []); return; }
+		select(false);
+		await followCleanup();
+	}
+
+	/** One window from the first check to the result. */
 	async function followCleanup() {
-		let c = await api("/api/cleanup");
-		while (c.running) {
-			$("#spareOpen").disabled = true;
-			$("#spareOpen").textContent = `Checking ${c.results.length + 1} of ${c.total}`;
-			await new Promise((r) => setTimeout(r, 1500));
-			c = await api("/api/cleanup");
+		const d = $("#ask"), bar = el("progress", { "aria-labelledby": "askTitle" }), line = el("p", { class: "mono", role: "status" });
+		const stay = (e) => e.preventDefault();
+		const cancel = button("Cancel", "secondary", async () => { cancel.disabled = true; await api("/api/cleanup/cancel", "POST").catch(() => {}); });
+		$("#askBody").replaceChildren(bar, line);
+		$("#askButtons").replaceChildren(cancel);
+		d.addEventListener("cancel", stay);
+		let c;
+		try {
+			for (;;) {
+				c = await api("/api/cleanup");
+				if (!c.running) break;
+				const checking = c.phase === "checking", total = checking ? c.to_check : c.to_delete, done = Math.min(checking ? c.results.length : c.deleted, total);
+				$("#askTitle").textContent = checking ? "Checking public status of the streams" : "Deleting";
+				bar.max = total || 1;
+				bar.value = done;
+				line.textContent = `${done} of ${total}`;
+				cancel.hidden = !checking;
+				if (!d.open) d.showModal();
+				await new Promise((r) => setTimeout(r, 700));
+			}
+		} finally {
+			d.removeEventListener("cancel", stay);
+			if (d.open) { const closed = new Promise((r) => d.addEventListener("close", r, { once: true })); d.close(); await closed; }
 		}
-		$("#spareOpen").disabled = false;
-		$("#spareOpen").textContent = "Choose what to delete";
 		await refreshLibrary();
-		const gone = c.results.filter((r) => r.deleted), kept = c.results.filter((r) => !r.deleted);
-		if (c.results.length) await ask(`${bytes(gone.reduce((a, r) => a + r.size, 0))} freed`, [say(`${gone.length} deleted.`), ...kept.map((r) => say(`Kept: ${r.title || r.path} (${(AVAILABILITY[r.why] || ["not found"])[0].toLowerCase()})`))], []);
+		if (c.cancelled) { await ask("Cancelled", say("Nothing was deleted."), []); return; }
+		const gone = c.results.filter((r) => r.deleted), kept = c.results.filter((r) => !r.deleted), again = kept.filter((r) => r.why !== "missing");
+		const a = await ask(gone.length ? `${weigh(gone)} freed` : "Nothing deleted", [
+			gone.length > 0 && say(`${several(gone.length)} deleted.`),
+			...(kept.length ? [say(`${several(kept.length)} kept:`), titles(kept)] : []),
+		].filter(Boolean), again.length ? [["Delete anyway", "yes", "danger"]] : [], "Done");
+		if (a) await clean([], again);
 	}
 
 	function renderChannels() {
@@ -234,7 +297,12 @@
 	}
 
 	$("#addForm").addEventListener("submit", find);
-	$("#spareOpen").addEventListener("click", chooseSpare);
+	$("#spareOpen").addEventListener("click", review);
+	$("#selectOpen").addEventListener("click", () => select(true));
+	$("#selectCancel").addEventListener("click", () => select(false));
+	$("#selectPublic").addEventListener("click", () => select(true, [...state.selected, ...state.library.recordings.filter((r) => r.availability === "public").map((r) => r.path)]));
+	$("#selectDelete").addEventListener("click", deleteSelected);
+	document.addEventListener("keydown", (e) => { if (e.key === "Escape" && state.selecting && !$("#ask").open) select(false); });
 	$("#search").addEventListener("input", (e) => { state.search = e.target.value; renderLibrary(); });
 	refreshChannels().catch(() => {});
 	every(4000, refreshNow);

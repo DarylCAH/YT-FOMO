@@ -334,13 +334,21 @@ def delete_unfinished(video_id: str) -> Dict[str, str]:
 
 class CleanupRequest(BaseModel):
 	paths: List[str]
+	force: List[str] = []
 
 
 @app.post("/api/cleanup")
 def start_cleanup(body: CleanupRequest) -> Dict[str, str]:
-	"""Delete recordings that are still public. YouTube is asked again about each one first."""
-	if not library.start_cleanup(body.paths):
+	"""Delete `paths` that YouTube shows as public when asked again now, and `force` without asking."""
+	if not library.start_cleanup(body.paths, body.force):
 		raise HTTPException(status_code=409, detail="Already running")
+	return {"status": "ok"}
+
+
+@app.post("/api/cleanup/cancel")
+def cancel_cleanup() -> Dict[str, str]:
+	if not library.cancel_cleanup():
+		raise HTTPException(status_code=409, detail="Too late to cancel")
 	return {"status": "ok"}
 
 

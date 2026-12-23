@@ -4,7 +4,7 @@
 	<meta charset="utf-8">
 	<meta name="viewport" content="width=device-width,initial-scale=1">
 	<title>YT-FOMO</title>
-	<link rel="stylesheet" href="/static/styles.css?v=5">
+	<link rel="stylesheet" href="/static/styles.css?v=6">
 	<meta name="color-scheme" content="dark">
 </head>
 <body>
@@ -27,14 +27,17 @@
 					<h2 id="spareTitle"></h2>
 					<p id="spareText" class="muted small"></p>
 				</div>
-				<button id="spareOpen" class="secondary" type="button">Choose what to delete</button>
+				<button id="spareOpen" class="secondary" type="button">Review</button>
 			</div>
 		</section>
 
-		<section>
+		<section id="recordingsSection">
 			<div class="row between">
 				<h2 class="eyebrow">Recordings</h2>
-				<span id="totals" class="mono muted small"></span>
+				<div class="row">
+					<span id="totals" class="mono muted small"></span>
+					<button id="selectOpen" class="small secondary" type="button">Select</button>
+				</div>
 			</div>
 			<div class="filters">
 				<input id="search" type="search" placeholder="Search titles" aria-label="Search titles">
@@ -64,6 +67,17 @@
 		<a href="https://github.com/yt-dlp/yt-dlp" target="_blank" rel="noopener">Powered by yt-dlp</a>
 	</footer>
 
+	<div id="selectBar" hidden>
+		<div class="container row between">
+			<span id="selectCount" class="mono" role="status"></span>
+			<div class="row">
+				<button id="selectPublic" class="small secondary" type="button">Select public</button>
+				<button id="selectCancel" class="small secondary" type="button">Cancel</button>
+				<button id="selectDelete" class="small danger" type="button">Delete</button>
+			</div>
+		</div>
+	</div>
+
 	<dialog id="ask" aria-labelledby="askTitle">
 		<h2 id="askTitle"></h2>
 		<div id="askBody"></div>
@@ -71,6 +85,6 @@
 	</dialog>
 
 	<script src="/static/bolts.js?v=3"></script>
-	<script src="/static/app.js?v=4"></script>
+	<script src="/static/app.js?v=5"></script>
 </body>
 </html>
