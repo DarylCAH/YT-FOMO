@@ -1,8 +1,8 @@
 FROM python:3.12-alpine
 
-# Install ffmpeg + jq + yt-dlp + FastAPI stack
-RUN apk add --no-cache ffmpeg jq && \
-    pip install --no-cache-dir yt-dlp fastapi "uvicorn[standard]" aiofiles pydantic
+# Install ffmpeg + jq + yt-dlp + FastAPI stack. yt-dlp runs YouTube's JavaScript with deno; its "default" extra brings the scripts for that.
+RUN apk add --no-cache ffmpeg jq deno && \
+    pip install --no-cache-dir "yt-dlp[default]" fastapi "uvicorn[standard]" aiofiles pydantic
 
 WORKDIR /app
 

@@ -2,10 +2,11 @@ import json
 import os
 import re
 import signal
+import subprocess
 import threading
 import time
 from subprocess import Popen, PIPE, STDOUT, DEVNULL
-from typing import Dict, Optional, List
+from typing import Any, Dict, Optional, List
 from urllib import request, parse
 from collections import deque
 
@@ -42,15 +43,21 @@ def _normalize_live_url(url: str) -> str:
 	return u
 
 
+def ytdlp_version() -> str:
+	try:
+		return subprocess.run(["yt-dlp", "--version"], stdout=PIPE, stderr=subprocess.DEVNULL, text=True, timeout=60, check=False).stdout.strip()
+	except (subprocess.TimeoutExpired, OSError):
+		return ""
+
+
 class ChannelWatcher(threading.Thread):
-	def __init__(self, channel: Channel, output_dir: str, interval_seconds: int, library: Library, log_sink: Optional[callable] = None, update_lock: Optional[threading.Lock] = None, others_recording: Optional[callable] = None):
+	def __init__(self, channel: Channel, output_dir: str, interval_seconds: int, library: Library, log_sink: Optional[callable] = None, update_lock: Optional[threading.Lock] = None):
 		super().__init__(daemon=True, name=f"watcher-{channel.id}")
 		self.channel = channel
 		self.interval_seconds = max(10, int(interval_seconds))
 		self.output_dir = ensure_channel_output_dir(output_dir, channel)
 		self.library = library
 		self.folder = channel_folder(channel)
-		self._others_recording = others_recording or (lambda me: False)
 		self._stop_event = threading.Event()
 		self._wake = threading.Event()
 		# Guards the recording process and what was asked of it.
@@ -61,8 +68,6 @@ class ChannelWatcher(threading.Thread):
 		# Optional notifications and auto-update
 		self.gotify_url = os.environ.get("GOTIFY_URL", "").strip().rstrip("/")
 		self.gotify_token = os.environ.get("GOTIFY_TOKEN", "").strip()
-		# Always keep yt-dlp up to date after each completed recording
-		self.autoupdate_ytdlp = True
 		# Reliability helpers
 		self._consecutive_failures = 0
 		self._fast_retry_until: float = 0.0
@@ -205,7 +210,8 @@ class ChannelWatcher(threading.Thread):
 		self.status.progress.updated_at = time.time()
 
 		start_time = time.time()
-		with self._proc_lock:
+		# Waits for a yt-dlp update that is under way: at most a minute or so, and the stream is recorded from its start.
+		with self._update_lock, self._proc_lock:
 			if self.is_stopped():
 				return
 			self._stop_mode = None
@@ -248,16 +254,6 @@ class ChannelWatcher(threading.Thread):
 				filesize_mb = filesize // (1024 * 1024)
 				msg = f"Recorded duration: {h:02d}:{m:02d}:{s:02d}\nFile: {os.path.basename(filename) if filename else 'unknown'}\nSize: {filesize_mb} MB"
 				self._notify("Stream ended", msg, priority=5)
-				# Update yt-dlp after each completed recording, unless another channel is using it
-				if not self._others_recording(self):
-					self._log("[watcher] Updating yt-dlp...")
-					try:
-						with self._update_lock:
-							up = Popen(["pip", "install", "--no-cache-dir", "-U", "yt-dlp"], stdout=PIPE, stderr=STDOUT, text=True)
-							_ = up.communicate(timeout=120)
-						self._log("[watcher] yt-dlp updated.")
-					except Exception as e:
-						self._log(f"[watcher] yt-dlp update failed: {e}")
 				# Enable fast-retry window for quick restarts
 				self._fast_retry_until = time.time() + 180
 
@@ -393,6 +389,7 @@ class WatchManager:
 		self._watchers: Dict[str, ChannelWatcher] = {}
 		self._logs: Dict[str, deque] = {}
 		self._update_lock = threading.Lock()
+		self.ytdlp: Dict[str, Any] = {}
 
 	def start_for_channel(self, channel: Channel) -> None:
 		with self._lock:
@@ -405,13 +402,35 @@ class WatchManager:
 				buf = self._logs.get(cid)
 				if buf is not None:
 					buf.append(f"{time.strftime('%H:%M:%S')} {line}")
-			w = ChannelWatcher(channel, self.output_dir, self.interval_seconds, self.library, log_sink=sink, update_lock=self._update_lock, others_recording=self._others_recording)
+			w = ChannelWatcher(channel, self.output_dir, self.interval_seconds, self.library, log_sink=sink, update_lock=self._update_lock)
 			self._watchers[channel.id] = w
 			w.start()
 
-	def _others_recording(self, me: ChannelWatcher) -> bool:
-		with self._lock:
-			return any(w is not me and w.status.progress.is_recording for w in self._watchers.values())
+	def update_ytdlp(self) -> bool:
+		"""Install the newest yt-dlp. False when it did not happen: a recording is running, or the install failed."""
+		with self._update_lock:
+			if any(st.progress.is_recording for st in self.list_statuses()):
+				return False
+			before = ytdlp_version()
+			try:
+				p = subprocess.run(["pip", "install", "--no-cache-dir", "--root-user-action=ignore", "-U", "yt-dlp[default]"], stdout=PIPE, stderr=STDOUT, text=True, timeout=300, check=False)
+				error = "" if p.returncode == 0 else (p.stdout or "").strip()[-300:] or "pip failed"
+			except (subprocess.TimeoutExpired, OSError) as e:
+				error = str(e)
+			now = ytdlp_version()
+			self.ytdlp = {"version": now, "checked_at": int(time.time()) if not error else self.ytdlp.get("checked_at"), "error": error}
+			print(f"[update] yt-dlp {now}" + (f", update failed: {error}" if error else f", was {before}" if now != before else ", already the newest"), flush=True)
+			return not error
+
+	def keep_ytdlp_fresh(self) -> None:
+		"""At start, then daily. A recording or a failure puts it off by 15 minutes, not a day."""
+		while True:
+			try:
+				done = self.update_ytdlp()
+			except Exception as e:
+				print(f"[update] {e}", flush=True)
+				done = False
+			time.sleep(24 * 3600 if done else 900)
 
 	def get(self, channel_id: str) -> Optional[ChannelWatcher]:
 		with self._lock:

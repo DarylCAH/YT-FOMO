@@ -22,13 +22,14 @@ OUTPUT_DIR = os.environ.get("OUTPUT_DIR", "/downloads")
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 INTERVAL_SECONDS = int(os.environ.get("INTERVAL_SECONDS", "60"))
 # A recording this new is never suggested for deletion: channels often hide a stream some hours after it ends
+CHECK_ON_OPEN_HOURS = float(os.environ.get("CHECK_ON_OPEN_HOURS", "3") or "3")
 CLEANUP_MIN_AGE_HOURS = int(os.environ.get("CLEANUP_MIN_AGE_HOURS", "24") or "24")
 
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 os.makedirs(DATA_DIR, exist_ok=True)
 
 store = ChannelStore(DATA_DIR)
-library = Library(OUTPUT_DIR, DATA_DIR, CLEANUP_MIN_AGE_HOURS)
+library = Library(OUTPUT_DIR, DATA_DIR, CLEANUP_MIN_AGE_HOURS, CHECK_ON_OPEN_HOURS)
 watch = WatchManager(OUTPUT_DIR, INTERVAL_SECONDS, library)
 library.busy_ids = watch.recording_ids
 
@@ -289,6 +290,7 @@ def record_stream(channel_id: str, video_id: str) -> Dict[str, str]:
 
 @app.get("/api/library")
 def get_library() -> Dict[str, Any]:
+	library.opened()
 	return library.view(store.list_channels(), channel_folder)
 
 
@@ -362,6 +364,7 @@ def status() -> Dict[str, Any]:
 	statuses = watch.list_statuses()
 	return {
 		"channels": [s.to_dict() for s in statuses],
+		"yt_dlp": watch.ytdlp,
 	}
 
 
@@ -490,20 +493,6 @@ def on_start() -> None:
 				time.sleep(1800)
 	threading.Thread(target=retention_job, daemon=True).start()
 
-	# Daily yt-dlp update when idle (no active recordings)
-	def daily_update_job() -> None:
-		while True:
-			try:
-				# Sleep until next day boundary roughly (24h)
-				time.sleep(24 * 3600)
-				# Skip if any recording is active
-				any_recording = any(s.progress.is_recording for s in watch.list_statuses())
-				if any_recording:
-					continue
-				# Perform update
-				subprocess.run(["pip", "install", "--no-cache-dir", "-U", "yt-dlp"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-			except Exception:
-				pass
-	threading.Thread(target=daily_update_job, daemon=True).start()
+	threading.Thread(target=watch.keep_ytdlp_fresh, daemon=True).start()
 
 

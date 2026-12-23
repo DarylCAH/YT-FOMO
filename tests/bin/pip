@@ -1,2 +1,3 @@
 #!/bin/sh
-exit 0
+echo "$@" >> "$FAKE/pip"
+[ ! -e "$FAKE/pip-fails" ] || { echo "no network"; exit 1; }

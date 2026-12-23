@@ -60,6 +60,7 @@ These map directly to the `environment:` section in `docker-compose.yml`:
 - `INTERVAL_SECONDS` (default `60`) — how often to probe each channel when idle
 - `GOTIFY_URL`, `GOTIFY_TOKEN` — optional push notifications on start/end
 - `CLEANUP_MIN_AGE_HOURS` (default `24`) — recordings newer than this are never suggested for deletion
+- `CHECK_ON_OPEN_HOURS` (default `3`) — opening the page asks YouTube again about recordings last checked longer ago than this; otherwise once a day
 - `TZ` — container timezone (affects timestamps)
 - Retention (optional):
   - `RETAIN_MAX_DAYS` (default `0`) — delete recordings older than N days
@@ -96,6 +97,12 @@ Each recording also gets a picture (`.jpg`) and a title file (`.nfo`) beside it,
 - `GET /api/logs?channel_id=...` — Recent per‑channel log lines  
 - `GET /api/metrics` — Lightweight status metrics  
 - `GET /healthz` — Health check for load balancers and uptime monitors
+
+---
+
+## yt-dlp
+
+Updated when the container starts and then daily, waiting for recordings to end. `GET /api/status` shows the version and the last update.
 
 ---
 

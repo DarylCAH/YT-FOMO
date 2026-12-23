@@ -3,6 +3,7 @@
 import json, os, signal, subprocess, sys, time
 F = os.environ["FAKE"]; a = sys.argv[1:]
 st = lambda: json.load(open(F + "/state.json"))
+if "--version" in a: print("2026.01.01"); sys.exit(0)
 if "--dump-single-json" in a:
 	s = st()
 	if s.get("probe_error"): sys.exit(1)

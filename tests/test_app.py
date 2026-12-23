@@ -200,3 +200,38 @@ def test_channel_picture_is_the_square_one():
 	assert avatar_url([{"url": "a", "width": 900, "height": 900}, {"url": "banner", "width": 2560, "height": 424}]) == "a"
 	assert avatar_url([{"url": "b", "id": "banner_uncropped"}, {"url": "a", "id": "avatar_uncropped"}]) == "a"
 	assert avatar_url(None) is None
+
+
+def test_opening_the_page_asks_again_only_after_the_threshold(env):
+	now = time.time()
+	ids = {k: (k * 11)[:11] for k in "abc"}
+	for k, v in ids.items():
+		video(env, f"20261210_{k}_{v}.mkv")
+	def facts(v, availability, hours):
+		name = next(p.name for p in env.folder.glob(f"*{v}.mkv"))
+		env.lib.update(v, availability=availability, checked_at=int(now - hours * 3600), tried_at=int(now - hours * 3600), durations={name: 2})
+	facts(ids["a"], "public", 4); facts(ids["b"], "public", 2); facts(ids["c"], "members", 10)
+	assert env.lib.next_due() is None  # nobody is looking: once a day is enough
+	for _ in range(3):
+		env.client.get("/api/library")
+	assert env.lib.next_due()["video_id"] == ids["a"]
+	set_state(env.fake, videos={ids["a"]: "subscriber_only"})
+	assert env.lib.check(env.lib.next_due()) == "members"
+	assert env.lib.next_due() is None  # b was asked two hours ago, c is already lost
+	facts(ids["c"], "members", 21)
+	assert env.lib.next_due()["video_id"] == ids["c"]
+
+
+def test_ytdlp_updates_when_nothing_records_and_says_when_it_fails(env):
+	env.main.watch.start_for_channel(env.main.store.list_channels()[0])
+	w = env.main.watch
+	assert w.update_ytdlp() and "yt-dlp[default]" in (env.fake / "pip").read_text()
+	st = until(lambda: w.list_statuses())[0]
+	st.progress.is_recording = True
+	(env.fake / "pip").unlink()
+	assert not w.update_ytdlp() and not (env.fake / "pip").exists()
+	st.progress.is_recording = False
+	(env.fake / "pip-fails").write_text("")
+	assert not w.update_ytdlp()
+	y = env.client.get("/api/status").json()["yt_dlp"]
+	assert "no network" in y["error"] and y["checked_at"]

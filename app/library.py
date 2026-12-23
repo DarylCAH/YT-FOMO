@@ -92,7 +92,8 @@ def classify(code: int, out: str, err: str) -> str:
 def ask_youtube(video_id: str) -> Dict[str, Any]:
 	try:
 		p = subprocess.run(
-			["yt-dlp", "--skip-download", "--no-warnings", "--ignore-no-formats-error",
+			# Whether a video is public needs no JavaScript, and leaving it out halves the work.
+			["yt-dlp", "--no-js-runtimes", "--skip-download", "--no-warnings", "--ignore-no-formats-error",
 			 "--print", "%(availability)s|%(live_status)s|%(thumbnail)s|%(title)s", "--", f"https://www.youtube.com/watch?v={video_id}"],
 			stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=60, check=False,
 		)
@@ -120,10 +121,13 @@ def avatar_url(thumbnails: Any) -> Optional[str]:
 
 
 class Library:
-	def __init__(self, output_dir: str, data_dir: str, min_age_hours: int = 24):
+	def __init__(self, output_dir: str, data_dir: str, min_age_hours: int = 24, open_hours: float = 3):
 		self.base = os.path.abspath(output_dir)
 		self.thumbs = os.path.join(data_dir, "thumbs")
 		self.min_age = min_age_hours * 3600
+		self.open_age = open_hours * 3600
+		self._opened_at = 0.0
+		self._wake = threading.Event()
 		self._path = os.path.join(data_dir, "library.json")
 		self._lock = threading.RLock()
 		# One delete, rescue or availability answer at a time.
@@ -420,9 +424,20 @@ class Library:
 						f"  <title>{escape(title)}</title>\n  <studio>{escape(os.path.dirname(r['path']).replace('_', ' '))}</studio>\n"
 						f"  <premiered>{day}</premiered>\n  <year>{day[:4]}</year>\n  <uniqueid type=\"youtube\">{vid}</uniqueid>\n</movie>\n")
 
+	def opened(self) -> None:
+		"""Someone is looking at the list, so answers may be only `open_age` old. A page asks every few seconds while it is open."""
+		new = not self.watched()
+		self._opened_at = time.time()
+		if new:
+			self._wake.set()
+
+	def watched(self) -> bool:
+		return time.time() - self._opened_at < 60
+
 	def next_due(self) -> Optional[Dict[str, Any]]:
-		"""The recording whose answer is oldest, if any is over 20 hours old. A failed attempt waits an hour."""
+		"""The recording whose answer is oldest, if any is too old. A failed attempt waits an hour."""
 		now = time.time()
+		watched = self.watched()
 		due = []
 		for r in scan(self.base)["finished"]:
 			if not r["video_id"] or r["video_id"] in self.busy_ids():
@@ -431,20 +446,24 @@ class Library:
 			incomplete = r["name"] not in m.get("durations", {})
 			if now - m.get("tried_at", 0) < 3600:
 				continue
-			if now - m.get("checked_at", 0) > 20 * 3600 or incomplete:
+			# Those already lost to the public are not worth asking about again within the day.
+			limit = self.open_age if watched and m.get("availability") not in ("members", "private", "gone") else 20 * 3600
+			if now - m.get("checked_at", 0) > limit or incomplete:
 				due.append((m.get("checked_at", 0), r))
 		return min(due, key=lambda x: x[0])[1] if due else None
 
 	def run_checks(self, pause: int = 20) -> None:
 		while True:
+			self._wake.clear()
+			wait = 120
 			try:
 				r = self.next_due() if not self.cleanup["running"] else None
 				if r:
 					self.check(r)
-				time.sleep(pause if r else 120)
+					wait = 1 if self.watched() else pause
 			except Exception as e:
 				print(f"[library] Check failed: {e}", flush=True)
-				time.sleep(120)
+			self._wake.wait(wait)
 
 	# --- freeing space -----------------------------------------------------
 	def start_cleanup(self, paths: List[str], force: List[str]) -> bool:
